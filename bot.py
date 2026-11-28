@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""บอทแจ้งข่าวเกมมือถือเปิดใหม่ / ใกล้เปิด โซนไทย SEA และ Global
+"""บอทปฏิทินเกมมือถือและ PC ที่กำลังจะเปิด / เปิดลงทะเบียนล่วงหน้า โซนไทย SEA และ Global
 ใช้เฉพาะ standard library (Python 3.9 ขึ้นไป) ไม่ต้อง pip install
 
   python bot.py --dry-run    แสดงผลบนจอ ไม่ส่ง ไม่บันทึก
@@ -26,7 +26,7 @@ BASE = Path(__file__).resolve().parent
 TZ = timezone(timedelta(hours=7))
 UA = "Mozilla/5.0 (compatible; MobileGameNewsBot/1.0)"
 MAX_AGE_DAYS = 7      # เอาเฉพาะข่าวไม่เกินกี่วัน
-MAX_PER_RUN = 10      # ส่งสูงสุดกี่ข่าวต่อรอบ
+MAX_PER_RUN = 15      # ส่งสูงสุดกี่เกมต่อรอบ
 
 # (คำค้น, ภาษา, ประเทศ, ceid) ของ Google News RSS แก้/เพิ่มได้ตามต้องการ
 QUERIES = [
@@ -35,6 +35,10 @@ QUERIES = [
     ("เกมมือถือ กำหนดเปิด SEA", "th", "TH", "TH:th"),
     ('"mobile game" "pre-registration" (SEA OR "Southeast Asia" OR Thailand)', "en-SG", "SG", "SG:en"),
     ('"mobile game" "global launch" OR "release date" Android iOS', "en-US", "US", "US:en"),
+    ("เกม PC ใหม่ กำหนดวางจำหน่าย", "th", "TH", "TH:th"),
+    ("เกมออนไลน์ PC เปิดลงทะเบียนล่วงหน้า", "th", "TH", "TH:th"),
+    ('"PC game" "release date" (Steam OR "pre-registration")', "en-US", "US", "US:en"),
+    ('game PC "Southeast Asia" ("release date" OR "pre-registration")', "en-SG", "SG", "SG:en"),
 ]
 
 
@@ -43,6 +47,7 @@ def rx(pattern):
 
 
 MOBILE = rx(r"มือถือ|สมาร์ทโฟน|\bmobile\b|\bandroid\b|\bios\b|app store|play store|google play")
+PC = rx(r"(?<![A-Za-z])PC(?![A-Za-z])|(?<![A-Za-z])steam(?![A-Za-z])|พีซี|เกมคอม|windows|epic games store")
 GAME = rx(r"เกม|\bgames?\b|gaming|rpg|moba|gacha")
 # "เปิด" มีคำว่า "ปิด" ซ้อนอยู่ จึงต้องกันด้วย (?<!เ)
 SHUTDOWN = rx(r"(?<!เ)ปิดให้บริการ|(?<!เ)ปิดตัว|ยุติ(การ)?ให้บริการ|(?<!เ)ปิดเซิร์ฟ|"
@@ -81,6 +86,13 @@ class News:
     summary: str
     published: datetime
     status: str = ""
+    platform: str = ""
+    launch: str = ""      # วันเปิด (ข้อความพร้อมแสดง)
+    prereg: str = ""      # วันเปิดลงทะเบียนล่วงหน้า
+    test: str = ""        # วันทดสอบ
+    other: str = ""       # วันที่ที่ระบุชนิดไม่ได้
+    name: str = ""        # ชื่อเกม (เท่าที่หาได้)
+    matched: bool = False
     region: str = ""
     thai: str = ""
     store: str = ""
@@ -89,6 +101,14 @@ class News:
     def key(self):
         norm = re.sub(r"\W+", "", self.title.lower())
         return hashlib.sha256(norm.encode()).hexdigest()
+
+    @property
+    def game_key(self):
+        """กันแจ้งเกมเดิมซ้ำจากหลายสำนักข่าว ใช้เมื่อมั่นใจชื่อเกม หรือมีวันที่ประกอบ"""
+        dates = (self.launch + self.prereg + self.test).replace(" (App Store)", "")
+        if not words(self.name) or not (self.matched or dates):
+            return None
+        return "game:" + "|".join([words(self.name), self.status, dates])
 
 
 def http(url, payload=None, headers=None, timeout=20):
@@ -137,13 +157,70 @@ def fetch_news():
     return items
 
 
+# ---------- อ่านวันที่จากหัวข่าว ----------
+TH_MONTHS = [("มกราคม", "ม.ค."), ("กุมภาพันธ์", "ก.พ."), ("มีนาคม", "มี.ค."), ("เมษายน", "เม.ย."),
+             ("พฤษภาคม", "พ.ค."), ("มิถุนายน", "มิ.ย."), ("กรกฎาคม", "ก.ค."), ("สิงหาคม", "ส.ค."),
+             ("กันยายน", "ก.ย."), ("ตุลาคม", "ต.ค."), ("พฤศจิกายน", "พ.ย."), ("ธันวาคม", "ธ.ค.")]
+EN_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+_TH = "|".join(re.escape(m) for pair in TH_MONTHS for m in pair)
+_EN = (r"(?<![A-Za-z])(?:January|February|March|April|May|June|July|August|September|October|November|"
+       r"December|(?:Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)\.?)(?![A-Za-z])")
+DATE = rx(
+    rf"(?<!\d)(?P<d1>\d{{1,2}})\s*(?P<th>{_TH})(?:\s*(?P<y1>25\d\d|20\d\d|[67]\d(?!\d)))?"
+    rf"|(?P<en2>{_EN})\s+(?P<d2>\d{{1,2}})(?:st|nd|rd|th)?(?!\d)(?:,?\s*(?P<y2>20\d\d))?"
+    rf"|(?<!\d)(?P<d3>\d{{1,2}})(?:st|nd|rd|th)?\s+(?P<en3>{_EN})(?:,?\s*(?P<y3>20\d\d))?")
+DATE_KIND = [
+    ("prereg", rx(r"ลงทะเบียน|pre[- ]?regist|pre[- ]?order")),
+    ("test", rx(r"ทดสอบ|\bCBT\b|\bOBT\b|beta|soft[- ]?launch")),
+    ("launch", rx(r"เปิดให้|เปิดจริง|เปิดเกม|เปิดตัว|เตรียมเปิด|จะเปิด|กำหนดเปิด|วางจำหน่าย|"
+                  r"launch|release|arriv|coming|out on")),
+]
+
+
+def find_dates(text, published):
+    """คืน [(ชนิด, วันที่)] ชนิด: prereg / test / launch / other"""
+    out, prev_end = [], 0
+    for m in DATE.finditer(text):
+        g = m.groupdict()
+        day = int(g["d1"] or g["d2"] or g["d3"])
+        if g["th"]:
+            month = next(i for i, pair in enumerate(TH_MONTHS, 1) if g["th"] in pair)
+        else:
+            month = EN_MONTHS.index((g["en2"] or g["en3"])[:3].lower()) + 1
+        raw = g["y1"] or g["y2"] or g["y3"]
+        year = int(raw) if raw else published.year
+        if raw and year < 100:
+            year += 2500          # 69 -> พ.ศ. 2569
+        if year > 2400:
+            year -= 543
+        try:
+            date = datetime(year, month, day).date()
+            if not raw and date < published.date() - timedelta(days=60):
+                date = date.replace(year=year + 1)
+        except ValueError:
+            continue
+        # ชนิดของวันที่ = คำสำคัญที่อยู่ใกล้ก่อนหน้าวันที่ที่สุด ถ้าไม่มีจึงดูคำที่ตามหลัง
+        before = text[max(prev_end, m.start() - 60):m.start()]
+        after = text[m.end():m.end() + 30]
+        hits = [(h.end(), kind) for kind, p in DATE_KIND for h in p.finditer(before)]
+        if hits:
+            kind = max(hits)[1]
+        else:
+            ahead = [(h.start(), kind) for kind, p in DATE_KIND for h in p.finditer(after)]
+            kind = min(ahead)[1] if ahead else "other"
+        out.append((kind, date))
+        prev_end = m.end()
+    return out
+
+
 def classify(n, now=None):
-    """คืน True ถ้าเป็นข่าวที่ต้องการ พร้อมเติมสถานะและโซน"""
+    """คืน True ถ้าเป็นเกมที่ยังไม่เปิด / กำลังจะมา พร้อมเติมสถานะ แพลตฟอร์ม โซน และวันที่"""
     now = now or datetime.now(timezone.utc)
     if now - n.published > timedelta(days=MAX_AGE_DAYS):
         return False
     text = f"{n.title} {n.summary}"
-    if SHUTDOWN.search(n.title) or not (MOBILE.search(text) and GAME.search(text)):
+    platforms = [label for label, p in (("มือถือ", MOBILE), ("PC", PC)) if p.search(text)]
+    if SHUTDOWN.search(n.title) or not (platforms and GAME.search(text)):
         return False
     # ดูสถานะจากหัวข่าวก่อน แล้วค่อยดูเนื้อย่อ
     for part in (n.title, n.summary):
@@ -152,14 +229,29 @@ def classify(n, now=None):
             break
     if not n.status:
         return False
+    today = now.astimezone(TZ).date()
+    found = find_dates(n.title, n.published.astimezone(TZ)) or find_dates(n.summary, n.published.astimezone(TZ))
+    for kind, date in found:
+        if not getattr(n, kind):
+            setattr(n, kind, f"{date:%d/%m/%Y}")
+    launches = [d for k, d in found if k == "launch"]
+    if launches and launches[0] < today:
+        return False  # เปิดไปแล้ว
+    if "เปิดแล้ว" in n.status:
+        if not (launches and launches[0] > today):
+            return False
+        n.status = "🔵 มีกำหนดเปิด / กำลังจะเปิด"
     regions = [name for name, p in REGIONS if p.search(text)]
     if not regions and OTHER_MARKET.search(text):
         return False
-    n.region = ", ".join(regions) or "ไม่ระบุ (ตรวจในข่าว)"
+    n.region = ", ".join(regions) or "ไม่ระบุ"
+    n.platform = " / ".join(platforms)
+    names = candidate_names(n.title)
+    n.name = names[0] if names else ""
     return True
 
 
-# ---------- ตรวจภาษาไทยจาก App Store ----------
+# ---------- ตรวจภาษาไทย ----------
 def words(s):
     return " ".join(re.findall(r"[a-z0-9]+", s.lower()))
 
@@ -170,7 +262,9 @@ def candidate_names(title):
     latin = re.findall(r"[A-Za-z0-9][A-Za-z0-9 :'&.\-]{2,}", title)
     noise = rx(r"\b(pre[- ]?registration|pre[- ]?register|pre[- ]?order|mobile|games?|android|ios|pc|"
                r"sea|global|southeast asia|thailand|launch(es|ed|ing)?|release[sd]?|date|opens?|now|"
-               r"available|announces?|officially|cbt|obt|on|for|in|the new)\b")
+               r"available|announces?|officially|cbt|obt|on|for|in|the new|steam|windows|playstation|ps[45]|"
+               r"xbox|nintendo|switch|epic games store|beta|soft|january|february|march|april|may|june|"
+               r"july|august|september|october|november|december)\b")
     out = []
     for c in quoted + latin:
         c = re.sub(r"\s+", " ", noise.sub("|", c))
@@ -210,7 +304,7 @@ def itunes_search(term, country):
 
 def find_app(title):
     for term in candidate_names(title):
-        for country in ("th", "sg", "us"):
+        for country in ("th", "us"):
             try:
                 app = match_app(itunes_search(term, country), title)
             except Exception as e:
@@ -226,34 +320,50 @@ def check_thai(n, app, now=None):
     text = f"{n.title} {n.summary}"
     langs = [c.upper() for c in (app or {}).get("languageCodesISO2A", [])]
     if app:
-        n.store = f"{app.get('trackName')} → {app.get('trackViewUrl', '')}"
+        n.name, n.matched = app.get("trackName", n.name), True
+        n.store = app.get("trackViewUrl", "")
         try:
             rel = datetime.fromisoformat(app["releaseDate"].replace("Z", "+00:00"))
-            label = "กำหนดเปิดบน App Store" if rel > now else "ลง App Store เมื่อ"
-            n.store = f"{label} {rel.astimezone(TZ):%d/%m/%Y} | {n.store}"
+            if rel > now and not n.launch:
+                n.launch = f"{rel.astimezone(TZ):%d/%m/%Y} (App Store)"
         except (KeyError, ValueError):
             pass
     if NO_THAI.search(text):
-        n.thai = "❌ ไม่มีภาษาไทย (ตามข่าว)"
+        n.thai = "❌ ไม่มี (ตามข่าว)"
     elif "TH" in langs:
-        n.thai = "✅ มีภาษาไทย (ข้อมูล App Store)"
+        n.thai = "✅ มี (App Store iOS)"
     elif HAS_THAI.search(text):
-        n.thai = "✅ มีภาษาไทย (ตามข่าว)"
+        n.thai = "✅ มี (ตามข่าว)"
     elif langs:
-        n.thai = "❌ ไม่พบภาษาไทยในรายการภาษาของ App Store"
+        n.thai = "❌ ไม่พบใน App Store iOS"
     else:
         n.thai = "❓ ยังไม่ทราบ"
 
 
 # ---------- ส่งแจ้งเตือน ----------
 def format_news(n):
-    lines = [f"🎮 {n.title}",
-             f"สถานะ: {n.status}",
-             f"โซน: {n.region}",
-             f"ภาษาไทย: {n.thai}"]
+    """ข้อความสั้น: ชื่อเกม วันเปิด/ลงทะเบียน โซน ภาษาไทย ลิงก์"""
+    title = n.name if n.matched else (n.title if len(n.title) <= 110 else n.title[:109] + "…")
+    lines = [f"🎮 {title} [{n.platform}]"]
+    if n.launch:
+        lines.append(f"📅 เปิด: {n.launch}")
+    elif "เปิดแล้ว" not in n.status:
+        lines.append("📅 เปิด: ยังไม่พบวันที่")
+    if n.prereg:
+        lines.append(f"📝 ลงทะเบียนล่วงหน้า (วันที่ในข่าว): {n.prereg}")
+    elif "ลงทะเบียน" in n.status:
+        lines.append("📝 ลงทะเบียนล่วงหน้า: มีข่าวเปิดรับ (ไม่พบวันที่)")
+    if n.test:
+        lines.append(f"🧪 ทดสอบ: {n.test}")
+    elif "ทดสอบ" in n.status:
+        lines.append("🧪 ช่วงทดสอบ (ไม่พบวันที่)")
+    if n.other:
+        lines.append(f"🗓 วันที่ในข่าว: {n.other}")
+    lines.append(f"🌏 โซน: {n.region}")
+    lines.append(f"🇹🇭 ภาษาไทย: {n.thai}")
     if n.store:
-        lines.append(n.store)
-    lines.append(f"ข่าว: {n.source} ({n.published.astimezone(TZ):%d/%m %H:%M}) {n.link}")
+        lines.append(f"🍎 {n.store}")
+    lines.append(f"🔗 {n.link}")
     return "\n".join(lines)
 
 
@@ -306,6 +416,12 @@ def is_sent(db, key, channel):
     return db.execute("SELECT 1 FROM sent WHERE key=? AND channel=?", (key, channel)).fetchone() is not None
 
 
+def mark(db, keys, channels):
+    now = datetime.now(TZ).isoformat()
+    db.executemany("INSERT OR IGNORE INTO sent VALUES (?,?,?)", [(k, c, now) for k in keys for c in channels])
+    db.commit()
+
+
 def run_once(db, dry_run):
     channels = [] if dry_run else configured_channels()
     if not dry_run and not channels:
@@ -317,11 +433,25 @@ def run_once(db, dry_run):
         if n.key not in found and classify(n):
             found[n.key] = n
     fresh = [n for n in found.values() if dry_run or any(not is_sent(db, n.key, c) for c in names)]
-    # ข่าวที่ระบุโซนไทย/SEA ขึ้นก่อน แล้วเรียงใหม่ไปเก่า
-    fresh.sort(key=lambda n: (("ไทย" in n.region or "SEA" in n.region), n.published), reverse=True)
-    fresh = fresh[:MAX_PER_RUN]
+    # ที่มีวันเปิดขึ้นก่อน ตามด้วยโซนไทย/SEA แล้วข่าวใหม่
+    fresh.sort(key=lambda n: (bool(n.launch or n.prereg), "ไทย" in n.region or "SEA" in n.region,
+                              n.published), reverse=True)
+    picked, seen = [], set()
     for n in fresh:
-        check_thai(n, find_app(n.title))
+        if len(picked) >= MAX_PER_RUN:
+            break
+        # ค้น App Store เฉพาะข่าวเกมมือถือ
+        check_thai(n, find_app(n.title) if "มือถือ" in n.platform else None)
+        gk = n.game_key
+        if gk:
+            old = [c for c in names if is_sent(db, gk, c)]
+            if gk in seen or (names and len(old) == len(names)):
+                if not dry_run and gk not in seen:  # เคยแจ้งแล้ว จดหัวข่าวนี้ไว้ด้วย
+                    mark(db, [n.key], names)
+                continue
+            seen.add(gk)
+        picked.append(n)
+    fresh = picked
     print(f"พบข่าวเข้าเงื่อนไข {len(found)} ข่าว จะแสดง/ส่ง {len(fresh)} ข่าว")
     if dry_run:
         for n in fresh:
@@ -337,9 +467,7 @@ def run_once(db, dry_run):
                 print(f"[error] ส่ง {name} ไม่สำเร็จ: {e}", file=sys.stderr)
                 failed.append(name)
                 break
-            now = datetime.now(TZ).isoformat()
-            db.executemany("INSERT OR IGNORE INTO sent VALUES (?,?,?)", [(n.key, name, now) for n in group])
-            db.commit()
+            mark(db, [k for n in group for k in (n.key, n.game_key) if k], [name])
             time.sleep(1.5)
     if failed:  # ให้ exit code ไม่เป็น 0 เพื่อให้ GitHub Actions แจ้งว่ารันพลาด
         raise RuntimeError("ส่งไม่สำเร็จ: " + ", ".join(failed))
