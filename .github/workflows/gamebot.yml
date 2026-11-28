@@ -1,0 +1,49 @@
+name: game-news-bot
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"   # ทุก 3 ชั่วโมง นาทีที่ 17 (เวลา UTC)
+  workflow_dispatch:         # ปุ่มกดรันเอง
+    inputs:
+      dry_run:
+        description: "ทดลอง (แสดงผลใน log ไม่ส่ง)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write            # ให้ commit ไฟล์ sent.db กลับเข้า repo
+
+concurrency:
+  group: game-news-bot       # กันรันซ้อนกัน
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      LINE_CHANNEL_TOKEN: ${{ secrets.LINE_CHANNEL_TOKEN }}
+      LINE_TO: ${{ secrets.LINE_TO }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: ตรวจว่าตั้งค่าช่องทางส่งแล้ว
+        if: ${{ !inputs.dry_run }}
+        run: python -c "import sys, bot; sys.exit(0 if bot.configured_channels() else 'ยังไม่ได้ตั้ง Secrets ของช่องทางส่ง')"
+      - name: รันบอท
+        run: python bot.py ${{ inputs.dry_run && '--dry-run' || '' }}
+      - name: บันทึกข่าวที่ส่งแล้ว
+        if: ${{ always() && !inputs.dry_run }}
+        run: |
+          [ -f sent.db ] || exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f sent.db
+          git diff --cached --quiet && exit 0
+          git commit -m "update sent.db"
+          git pull --rebase
+          git push
