@@ -387,6 +387,17 @@ def configured_channels():
     return out
 
 
+def send_heartbeat(found, now=None):
+    """ข้อความเงียบ (ไม่มีเสียง) บอกว่าบอทยังทำงาน ส่งเฉพาะ Telegram"""
+    token, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+    if not (token and chat):
+        return
+    now = (now or datetime.now(timezone.utc)).astimezone(TZ)
+    http(f"https://api.telegram.org/bot{token}/sendMessage",
+         {"chat_id": chat, "disable_notification": True,
+          "text": f"✅ เช็คแล้ว {now:%d/%m %H:%M} น. ยังไม่มีเกมใหม่ (ข่าวเข้าเงื่อนไข {found} ข่าว)"})
+
+
 def pack(items, limit):
     """รวมหลายข่าวในข้อความเดียว (ประหยัดโควตา LINE) คืน [(ข้อความ, [ข่าว])]"""
     batches, text, group = [], "", []
@@ -458,6 +469,13 @@ def run_once(db, dry_run):
             print("\n" + format_news(n))
         return
     failed = []
+    # รอบที่ Telegram ไม่มีอะไรใหม่ ให้ส่งข้อความเช็คแทน
+    if "telegram" in names and all(is_sent(db, n.key, "telegram") for n in fresh):
+        try:
+            send_heartbeat(len(found))
+        except Exception as e:
+            print(f"[error] ส่งข้อความเช็คไม่สำเร็จ: {e}", file=sys.stderr)
+            failed.append("telegram (ข้อความเช็ค)")
     for name, send, limit in channels:
         pending = [n for n in fresh if not is_sent(db, n.key, name)]
         for text, group in pack(pending, limit):
