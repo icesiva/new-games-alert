@@ -23,7 +23,6 @@ class ClassifyTest(unittest.TestCase):
     def test_statuses(self):
         cases = {
             "Dragon Sample เกมมือถือใหม่ เปิดลงทะเบียนล่วงหน้าโซน SEA": "ลงทะเบียน",
-            "Dragon Sample เกมมือถือ เปิดให้บริการแล้ววันนี้": "เปิดแล้ว",
             "Dragon Sample เกมมือถือ กำหนดเปิด 5 ธันวาคม": "มีกำหนด",
             "Dragon Sample mobile game launches on December 5 worldwide": "มีกำหนด",
             "Dragon Sample mobile game open beta begins": "ทดสอบ",
@@ -35,6 +34,8 @@ class ClassifyTest(unittest.TestCase):
 
     def test_rejects(self):
         for n in (news("Dragon Sample เกมมือถือ ประกาศปิดให้บริการ"),
+                  news("Dragon Sample เกมมือถือ เปิดให้บริการแล้ววันนี้"),
+                  news("Dragon Sample PS5 game release date announced"),
                   news("Dragon Sample mobile game shutting down after global launch"),
                   news("Dragon Sample mobile game launches in Japan"),
                   news("สมาร์ทโฟนรุ่นใหม่ เปิดตัวแล้ว"),
@@ -42,7 +43,7 @@ class ClassifyTest(unittest.TestCase):
             self.assertFalse(bot.classify(n), n.title)
 
     def test_region(self):
-        n = news("Dragon Sample เกมมือถือ เปิดแล้วในประเทศไทย และ SEA")
+        n = news("Dragon Sample เกมมือถือ เตรียมเปิดในประเทศไทย และ SEA")
         bot.classify(n)
         self.assertEqual(n.region, "ไทย, SEA")
 
@@ -73,6 +74,46 @@ class ThaiTest(unittest.TestCase):
         self.assertEqual(names, ["Dragon Sample"])
 
 
+class DateTest(unittest.TestCase):
+    PUB = datetime(2026, 11, 28, tzinfo=bot.TZ)
+
+    def dates(self, text):
+        return [(k, d.isoformat()) for k, d in bot.find_dates(text, self.PUB)]
+
+    def test_formats(self):
+        self.assertEqual(self.dates("เตรียมเปิด 5 ธ.ค. นี้"), [("launch", "2026-12-05")])
+        self.assertEqual(self.dates("กำหนดเปิด 15 มกราคม 2570"), [("launch", "2027-01-15")])
+        self.assertEqual(self.dates("เปิดให้บริการ 3 ก.พ. 70"), [("launch", "2027-02-03")])
+        self.assertEqual(self.dates("launches on January 7"), [("launch", "2027-01-07")])
+        self.assertEqual(self.dates("release date set for 9th December 2026"), [("launch", "2026-12-09")])
+        self.assertEqual(self.dates("เกมใหม่ 31 กุมภาพันธ์"), [])
+
+    def test_kinds(self):
+        self.assertEqual(self.dates("เปิดลงทะเบียนล่วงหน้า 1 ธ.ค. เตรียมเปิดให้เล่น 20 ธ.ค."),
+                         [("prereg", "2026-12-01"), ("launch", "2026-12-20")])
+        self.assertEqual(self.dates("closed beta starts December 3"), [("test", "2026-12-03")])
+
+    def test_classify_pc_and_past(self):
+        now = self.PUB
+        n = bot.News("Sample Quest เกม PC กำหนดวางจำหน่าย 20 ธันวาคม", "u", "s", "", now)
+        self.assertTrue(bot.classify(n, now))
+        self.assertEqual((n.platform, n.launch), ("PC", "20/12/2026"))
+        old = bot.News("Sample Quest เกม PC วางจำหน่าย 20 พฤศจิกายน กำลังจะเปิด", "u", "s", "", now)
+        self.assertFalse(bot.classify(old, now))
+
+    def test_same_game_once(self):
+        db = bot.open_db(":memory:")
+        sent = []
+        items = [news(f"Dragon Sample เกมมือถือ เปิดลงทะเบียนล่วงหน้า {x}") for x in ("แล้ว", "วันนี้")]
+        for batch in (items[:1], items[1:]):
+            with mock.patch.object(bot, "fetch_news", lambda: batch), \
+                 mock.patch.object(bot, "find_app", lambda t: app()), \
+                 mock.patch.object(bot, "configured_channels", lambda: [("fake", sent.append, 4096)]), \
+                 mock.patch.object(bot.time, "sleep", lambda s: None):
+                bot.run_once(db, False)
+        self.assertEqual(len(sent), 1)
+
+
 class PipelineTest(unittest.TestCase):
     RSS = f"""<rss><channel><item>
     <title>Dragon Sample เกมมือถือ เปิดลงทะเบียนล่วงหน้า SEA - ตัวอย่าง</title>
@@ -100,7 +141,7 @@ class PipelineTest(unittest.TestCase):
         self.run_bot(db, sent.append)    # ต้องไม่ส่งซ้ำ
         self.assertEqual(len(sent), 1)
         self.assertEqual(sent[0].count("🎮"), 1)
-        self.assertIn("✅ มีภาษาไทย", sent[0])
+        self.assertIn("✅ มี (App Store iOS)", sent[0])
         self.assertNotIn(" - ตัวอย่าง", sent[0])
 
     def test_pack_limit(self):
