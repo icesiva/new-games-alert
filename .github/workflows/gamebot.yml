@@ -2,7 +2,7 @@ name: game-news-bot
 
 on:
   schedule:
-    - cron: "17 */3 * * *"   # ทุก 3 ชั่วโมง นาทีที่ 17 (เวลา UTC)
+    - cron: "17 * * * *"     # ทุก 1 ชั่วโมง นาทีที่ 17
   workflow_dispatch:         # ปุ่มกดรันเอง
     inputs:
       dry_run:
