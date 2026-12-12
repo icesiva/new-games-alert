@@ -27,6 +27,8 @@ TZ = timezone(timedelta(hours=7))
 UA = "Mozilla/5.0 (compatible; MobileGameNewsBot/1.0)"
 MAX_AGE_DAYS = 7      # เอาเฉพาะข่าวไม่เกินกี่วัน
 MAX_PER_RUN = 15      # ส่งสูงสุดกี่เกมต่อรอบ
+REMIND_DAYS = 1       # แจ้งซ้ำล่วงหน้ากี่วันก่อนวันเปิด
+REMIND_FROM_HOUR = 9  # ไม่แจ้งซ้ำก่อนกี่โมง (เวลาไทย) จะได้ไม่เด้งกลางดึก
 
 # (คำค้น, ภาษา, ประเทศ, ceid) ของ Google News RSS แก้/เพิ่มได้ตามต้องการ
 QUERIES = [
@@ -398,11 +400,11 @@ def send_heartbeat(found, now=None):
           "text": f"✅ เช็คแล้ว {now:%d/%m %H:%M} น. ยังไม่มีเกมใหม่ (ข่าวเข้าเงื่อนไข {found} ข่าว)"})
 
 
-def pack(items, limit):
+def pack(items, limit, fmt=None):
     """รวมหลายข่าวในข้อความเดียว (ประหยัดโควตา LINE) คืน [(ข้อความ, [ข่าว])]"""
     batches, text, group = [], "", []
     for n in items:
-        block = format_news(n)
+        block = (fmt or format_news)(n)
         if len(block) > limit:  # ลิงก์ยาวผิดปกติ: ตัดให้พอดี
             block = block[: limit - 1] + "…"
         joined = f"{text}\n\n{block}" if text else block
@@ -420,7 +422,85 @@ def pack(items, limit):
 def open_db(path):
     db = sqlite3.connect(path)
     db.execute("CREATE TABLE IF NOT EXISTS sent (key TEXT, channel TEXT, at TEXT, PRIMARY KEY (key, channel))")
+    db.execute(WATCH_SCHEMA)
     return db
+
+
+WATCH_SCHEMA = """CREATE TABLE IF NOT EXISTS watch (
+    key TEXT PRIMARY KEY, title TEXT, platform TEXT, region TEXT, thai TEXT,
+    link TEXT, store TEXT, launch TEXT, updated TEXT)"""
+
+
+def launch_date(n):
+    """แปลงวันเปิดของข่าว (dd/mm/yyyy ...) เป็น date หรือ None"""
+    m = re.match(r"(\d{2})/(\d{2})/(\d{4})", n.launch or "")
+    try:
+        return datetime(int(m[3]), int(m[2]), int(m[1])).date() if m else None
+    except ValueError:
+        return None
+
+
+def watch_key(n):
+    return "watch:" + (words(n.name) or n.key)
+
+
+def update_watch(db, items, today):
+    """จดเกมที่มีวันเปิดในอนาคตไว้ แม้เคยแจ้งไปแล้ว เพื่อใช้แจ้งซ้ำก่อนเปิด"""
+    now = datetime.now(TZ).isoformat()
+    for n in items:
+        d = launch_date(n)
+        if not d or d < today:
+            continue
+        title = n.name if n.matched else (n.title if len(n.title) <= 110 else n.title[:109] + "…")
+        db.execute(
+            """INSERT INTO watch VALUES (?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(key) DO UPDATE SET title=excluded.title, platform=excluded.platform,
+                 region=excluded.region, link=excluded.link, launch=excluded.launch, updated=excluded.updated,
+                 thai=CASE WHEN excluded.thai<>'' THEN excluded.thai ELSE watch.thai END,
+                 store=CASE WHEN excluded.store<>'' THEN excluded.store ELSE watch.store END""",
+            (watch_key(n), title, n.platform, n.region, n.thai, n.link, n.store, d.isoformat(), now))
+    # ลบเกมที่เปิดไปนานแล้วออก ไม่ให้ตารางโตไม่หยุด
+    db.execute("DELETE FROM watch WHERE launch < ?", ((today - timedelta(days=7)).isoformat(),))
+    db.commit()
+
+
+@dataclass
+class Reminder:
+    key: str        # remind:<เกม>:<วันเปิด> เปลี่ยนวันเปิด = แจ้งใหม่ได้อีกครั้ง
+    title: str
+    platform: str
+    region: str
+    thai: str
+    link: str
+    store: str
+    launch: str
+    days_left: int
+
+
+def due_reminders(db, now=None):
+    now = (now or datetime.now(timezone.utc)).astimezone(TZ)
+    if now.hour < REMIND_FROM_HOUR:
+        return []
+    out = []
+    for key, title, plat, region, thai, link, store, launch in db.execute(
+            "SELECT key, title, platform, region, thai, link, store, launch FROM watch ORDER BY launch"):
+        left = (datetime.fromisoformat(launch).date() - now.date()).days
+        if 0 <= left <= REMIND_DAYS:
+            out.append(Reminder(f"remind:{key}:{launch}", title, plat, region, thai or "❓ ยังไม่ทราบ",
+                                link, store, datetime.fromisoformat(launch).strftime("%d/%m/%Y"), left))
+    return out
+
+
+def format_reminder(r):
+    when = "พรุ่งนี้" if r.days_left == 1 else "วันนี้"
+    lines = [f"⏰ {when}เปิดให้เล่น! 🎮 {r.title} [{r.platform}]",
+             f"📅 เปิด: {r.launch}",
+             f"🌏 โซน: {r.region}",
+             f"🇹🇭 ภาษาไทย: {r.thai}"]
+    if r.store:
+        lines.append(f"🍎 {r.store}")
+    lines.append(f"🔗 {r.link}")
+    return "\n".join(lines)
 
 
 def is_sent(db, key, channel):
@@ -433,7 +513,7 @@ def mark(db, keys, channels):
     db.commit()
 
 
-def run_once(db, dry_run):
+def run_once(db, dry_run, now=None):
     channels = [] if dry_run else configured_channels()
     if not dry_run and not channels:
         print("ยังไม่ได้ตั้งค่าช่องทางส่ง จึงทำงานแบบ dry-run")
@@ -463,14 +543,20 @@ def run_once(db, dry_run):
             seen.add(gk)
         picked.append(n)
     fresh = picked
-    print(f"พบข่าวเข้าเงื่อนไข {len(found)} ข่าว จะแสดง/ส่ง {len(fresh)} ข่าว")
+    if not dry_run:
+        update_watch(db, found.values(), (now or datetime.now(timezone.utc)).astimezone(TZ).date())
+    reminders = due_reminders(db, now)
+    print(f"พบข่าวเข้าเงื่อนไข {len(found)} ข่าว จะแสดง/ส่ง {len(fresh)} ข่าว, แจ้งซ้ำใกล้เปิด {len(reminders)} เกม")
     if dry_run:
         for n in fresh:
             print("\n" + format_news(n))
+        for r in reminders:
+            print("\n" + format_reminder(r))
         return
     failed = []
-    # รอบที่ Telegram ไม่มีอะไรใหม่ ให้ส่งข้อความเช็คแทน
-    if "telegram" in names and all(is_sent(db, n.key, "telegram") for n in fresh):
+    # รอบที่ Telegram ไม่มีอะไรใหม่ (ทั้งข่าวและแจ้งซ้ำ) ให้ส่งข้อความเช็คแทน
+    if "telegram" in names and all(is_sent(db, n.key, "telegram") for n in fresh) \
+            and all(is_sent(db, r.key, "telegram") for r in reminders):
         try:
             send_heartbeat(len(found))
         except Exception as e:
@@ -486,6 +572,16 @@ def run_once(db, dry_run):
                 failed.append(name)
                 break
             mark(db, [k for n in group for k in (n.key, n.game_key) if k], [name])
+            time.sleep(1.5)
+        due = [r for r in reminders if not is_sent(db, r.key, name)]
+        for text, group in pack(due, limit, format_reminder):
+            try:
+                send(text)
+            except Exception as e:
+                print(f"[error] ส่งแจ้งซ้ำ {name} ไม่สำเร็จ: {e}", file=sys.stderr)
+                failed.append(name)
+                break
+            mark(db, [r.key for r in group], [name])
             time.sleep(1.5)
     if failed:  # ให้ exit code ไม่เป็น 0 เพื่อให้ GitHub Actions แจ้งว่ารันพลาด
         raise RuntimeError("ส่งไม่สำเร็จ: " + ", ".join(failed))
